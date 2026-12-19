@@ -3,20 +3,20 @@
 [![CI](https://github.com/JosephJonathanFernandes/AAI_Chatbot/actions/workflows/ci.yml/badge.svg)](https://github.com/JosephJonathanFernandes/AAI_Chatbot/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A domain-restricted college assistant chatbot built with Python, Streamlit, classical NLP + sentence embeddings, and LLM orchestration (Groq primary, Google Gemini fallback).
+A domain-grounded assistant chatbot over a **synthetic/fictional college dataset** ("Advanced Academic Institute", `555-1234`, `@aai.edu`), built with Python, Streamlit, classical NLP + sentence embeddings, and LLM orchestration (Groq primary, Google Gemini fallback).
 
-> **Live Demo:** Not yet deployed to a public host. The app is ready for Streamlit Community Cloud (`app.py`) with built-in daily and per-session rate limits (`DAILY_QUERY_LIMIT`, `SESSION_QUERY_LIMIT`) and `st.secrets` support. Once deployed, add the public URL here.
+> **Live Demo:** Not yet deployed to a public host. The app is ready for Streamlit Community Cloud (`app.py`) with `st.secrets` support and basic in-memory daily/session rate limits (`DAILY_QUERY_LIMIT`, `SESSION_QUERY_LIMIT`). Because these counters live in per-process memory (resetting on restart and per new session), configure provider-side spending and usage limits in the Groq and Gemini dashboards as well. Once deployed, add the public URL here.
 
 ## Overview
 
-AAI Chatbot answers student and applicant questions about college fees, exams, placements, hostel facilities, admissions, faculty, library access, and timetables. It is intended for prospective and current students who ask routine academic and administrative questions in mixed or informal phrasing, and for developers studying guided NLP + LLM pipelines.
+AAI Chatbot answers questions grounded in a fictional college knowledge base (`data/college_data.json`: fees, exams, placements, hostel facilities, admissions, faculty, library access, and timetables). It is intended as a portfolio/demo architecture for guided NLP + LLM pipelines handling informal student-style phrasing.
 
 Instead of sending raw user text straight to an LLM, every turn passes through:
 
-1. **Input guardrails** (`input_guardrails.py`) — strips control characters, caps message length, and flags prompt-injection phrases.
+1. **Input hygiene** (`input_guardrails.py`) — strips control characters, caps message length, and runs basic phrase-based checks for common prompt-injection strings (not a security boundary; novel phrasing can bypass regex rules).
 2. **Intent classification** (`intent_model.py`) — weighted ensemble combining sentence embeddings (`all-MiniLM-L6-v2`, 75%) and TF-IDF + Logistic Regression (25%).
 3. **Emotion & tone detection** (`emotion_detector.py`, `emotional_tone_detector.py`) — detects user sentiment/urgency to adapt response tone.
-4. **Scope control** (`scope_detector.py`) — rejects out-of-domain and prompt-injection queries **before any LLM API call is made**.
+4. **Scope control** (`scope_detector.py`) — rejects out-of-domain queries **before any LLM API call is made**.
 5. **Grounded prompt engineering** (`prompt_engineering.py`, `time_context.py`, `context_manager.py`) — injects relevant entries from `data/college_data.json`, time context, and recent conversation turns.
 6. **LLM generation with fallback** (`llm_handler.py`) — calls Groq (`llama-3.1-8b-instant`) with API key rotation (`GROQ_API_KEY_1..5`), throttling, bounded exponential backoff with jitter, and automatic fallback to Google Gemini (`gemini-2.5-flash`).
 7. **Local SQLite logging** (`database.py`) — records interaction metadata locally (can be disabled via `DISABLE_DB_LOGGING=true`).
@@ -126,15 +126,17 @@ Measured on **2026-12-19** using `python scripts/evaluate.py`.
 
 ### Methodology
 
-- **Intent dataset:** `data/intents.json` contains 651 raw patterns across 18 intents. Patterns are deduplicated by normalized lowercase text (639 unique patterns) before splitting so no utterance appears in both sets.
-- **Train/test split:** Deterministic stratified 80/20 split (`random_state=42`): **511 training** / **128 held-out test** utterances, verified **0 overlap**.
-- **Caveat on size:** The held-out test set is small (128 utterances total, 2–19 examples per intent), so per-intent metrics on smaller classes (`unknown`, `campus_life`, `affirmation`, etc.) have high variance.
+- **Intent dataset:** `data/intents.json` contains 651 raw patterns across 18 intents. Patterns are deduplicated by normalized lowercase text (639 unique patterns) before splitting so no exact string appears in both sets.
+- **Train/test split:** Deterministic stratified 80/20 split (`random_state=42`): **511 training** / **128 held-out test** utterances, verified **0 exact overlap**.
+- **Caveats:**
+  - The held-out test set is **small** (128 utterances total, 2–19 examples per intent). At n = 128, 85.94% carries a ~±6 percentage point 95% confidence interval (roughly **80%–92%**), and smaller classes have high variance.
+  - Because the test set is drawn from the same template-style pattern file (`data/intents.json`) as the training set, near-duplicates across the split likely inflate the measured accuracy compared to unseen real-world user queries.
 
 ### Intent Classification Results (Held-Out Set, n = 128)
 
 | Metric | Score |
 | --- | --- |
-| **Accuracy** | **85.94%** (110 / 128) |
+| **Accuracy** | **85.94%** (110 / 128; ~80–92% at 95% CI) |
 | **Macro F1** | **0.8559** |
 | **Weighted F1** | **0.8550** |
 
@@ -161,11 +163,12 @@ Measured on **2026-12-19** using `python scripts/evaluate.py`.
 
 Most misclassifications (7 of 18) occur between `admission` and `eligibility`, which share overlapping phrasing (e.g., *"What's the eligibility criteria?"*, *"12th percentage requirement?"*). Run `python scripts/evaluate.py` to reproduce the full confusion matrix and error list.
 
-### Out-of-Scope Refusal (n = 25)
+### Out-of-Scope Refusal Smoke Test (n = 25)
 
-Evaluated on [`data/out_of_scope_eval.json`](data/out_of_scope_eval.json) (21 off-topic queries across weather, cooking, entertainment, finance, coding homework, hobbies, and trivia + 4 prompt-injection phrases):
+Evaluated on [`data/out_of_scope_eval.json`](data/out_of_scope_eval.json) (21 off-topic queries across weather, cooking, entertainment, finance, coding homework, hobbies, and trivia + 4 common prompt-injection phrases):
 
-- **Refused before LLM call:** **25 / 25 (100.0%)**
+- **Refused before LLM call:** **25 / 25** on this smoke-test set.
+- **Caveat:** These 25 prompts were written alongside the scope detector as a regression smoke test; they verify the guard triggers on those examples, not a general 100% refusal rate on arbitrary adversarial inputs.
 
 ## Screenshots
 
