@@ -15,6 +15,7 @@ Features:
 
 import os
 import time
+import logging
 import requests
 import random
 import threading
@@ -32,9 +33,12 @@ from time_context import TimeContext
 from prompt_engineering import PromptEngineer
 from scope_detector import ScopeDetector
 from confidence_threshold_manager import ConfidenceThresholdManager
+from input_guardrails import sanitize_user_input
 
 # Load environment variables from .env file
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 
 class LLMHandler:
@@ -138,8 +142,9 @@ class LLMHandler:
                 keys.append(legacy_key)
         
         if not keys:
-            print("[WARNING] No Groq API keys found in environment variables")
-            print("   Set GROQ_API_KEY_1, GROQ_API_KEY_2, etc. in .env file")
+            logger.warning(
+                "No Groq API keys configured in environment variables (set GROQ_API_KEY or GROQ_API_KEY_1..5)."
+            )
         
         # Remove duplicates while preserving order
         unique_keys = []
@@ -195,7 +200,11 @@ class LLMHandler:
                 # All keys in cooldown, just rotate normally
                 self.current_key_index = (old_index + 1) % len(self.groq_api_keys)
             
-            print(f"[ROTATE] Groq API key: key {old_index + 1} -> key {self.current_key_index + 1}")
+            logger.info(
+                "Rotated Groq API key slot: key_%d -> key_%d",
+                old_index + 1,
+                self.current_key_index + 1,
+            )
     
     def _throttle_request(self) -> None:
         """STRATEGY 1: Throttle requests to spread load over time (150ms between requests)."""
@@ -203,7 +212,11 @@ class LLMHandler:
             elapsed = time.time() - self.last_request_time
             if elapsed < self.min_request_interval:
                 sleep_time = self.min_request_interval - elapsed
-                print(f"[THROTTLE] Waiting {sleep_time:.2f}s (throttle rate: {1/self.min_request_interval:.1f} req/s)")
+                logger.debug(
+                    "Throttling Groq request for %.2fs (rate=%.1f req/s)",
+                    sleep_time,
+                    1 / self.min_request_interval,
+                )
                 time.sleep(sleep_time)
             self.last_request_time = time.time()
     
@@ -212,7 +225,11 @@ class LLMHandler:
         with self.active_requests_lock:
             self.active_requests += 1
             if self.active_requests > self.concurrent_limit:
-                print(f"[QUEUE] Waiting for slot... ({self.active_requests}/{self.concurrent_limit} active)")
+                logger.debug(
+                    "Concurrent request slot saturated (%d/%d active)",
+                    self.active_requests,
+                    self.concurrent_limit,
+                )
     
     def _release_concurrent_slot(self) -> None:
         """STRATEGY 2: Release concurrent request slot."""
@@ -252,7 +269,7 @@ class LLMHandler:
                 "tokens": category.split()
             }
         
-        print(f"[CACHE] Pre-cached {len(faq_queries)} FAQ queries to reduce API calls")
+        logger.debug("Pre-cached %d FAQ entries", len(faq_queries))
     
     def _get_key_health_status(self) -> Dict:
         """Get health metrics for all API keys."""
@@ -291,21 +308,78 @@ class LLMHandler:
             low_confidence_detected (bool): Flag indicating low intent confidence.
                                           Does NOT force "confused" emotion.
         """
+        start_time = time.time()
         try:
-            # Safety check for user_input
+            # Safety check and input guardrails (strip control chars, enforce max length)
             if not user_input or not isinstance(user_input, str):
                 user_input = "Hello"
+            else:
+                sanitized_input, guardrail_meta = sanitize_user_input(user_input)
+                if guardrail_meta.get("was_truncated"):
+                    logger.info(
+                        "Truncated oversized user input from %d to %d chars",
+                        guardrail_meta.get("original_length", 0),
+                        len(sanitized_input),
+                    )
+                user_input = sanitized_input or "Hello"
             
             self.total_api_calls += 1
-            start_time = time.time()
             
             # STEP 1: Check scope
             scope_info = self.scope_detector.get_scope_info(user_input, intent, confidence)
             if not isinstance(scope_info, dict):
-                print(f"ERROR: scope_info is {type(scope_info)}, not dict: {scope_info}")
+                logger.warning("Unexpected scope_info type: %s", type(scope_info).__name__)
                 scope_info = {"is_in_scope": True, "reason": "error", "out_of_scope_response": "", "should_clarify": False, "confidence": 0.5}
             
             is_in_scope = scope_info.get("is_in_scope", True)
+
+            # Reject out-of-scope queries before making any LLM API call
+            if not is_in_scope:
+                response_time = time.time() - start_time
+                logger.info(
+                    "Rejected out-of-scope query before LLM call (reason=%s, intent=%s, input_len=%d)",
+                    scope_info.get("reason", "out_of_scope"),
+                    intent,
+                    len(user_input),
+                )
+                return {
+                    "response": scope_info.get(
+                        "out_of_scope_response",
+                        "This is beyond my scope as a college assistant. Please ask about college fees, exams, placements, hostel, faculty, or admissions.",
+                    ),
+                    "error": None,
+                    "source": "scope_guard",
+                    "time": response_time,
+                    "is_in_scope": False,
+                    "intent": intent,
+                    "confidence": confidence,
+                    "emotion": emotion,
+                    "should_clarify": False,
+                }
+
+            # Fail cleanly with a clear message when no LLM API keys are configured
+            if not self.groq_api_keys and not self.gemini_client:
+                response_time = time.time() - start_time
+                logger.warning(
+                    "No LLM API keys configured (intent=%s, input_len=%d)",
+                    intent,
+                    len(user_input),
+                )
+                return {
+                    "response": (
+                        "API key configuration is missing. Please set GROQ_API_KEY "
+                        "(or GROQ_API_KEY_1) and/or GEMINI_API_KEY in your environment "
+                        "or .env file, then try again."
+                    ),
+                    "error": "Missing API keys: set GROQ_API_KEY or GEMINI_API_KEY",
+                    "source": "config_error",
+                    "time": response_time,
+                    "is_in_scope": is_in_scope,
+                    "intent": intent,
+                    "confidence": confidence,
+                    "emotion": emotion,
+                    "should_clarify": False,
+                }
             
             # STEP 2: Get relevant knowledge grounding
             relevant_knowledge = self._get_grounded_knowledge(intent, user_input)
@@ -368,19 +442,15 @@ class LLMHandler:
             elif clarification_count > 0:
                 system_prompt += "\n\nCLARIFICATION ALREADY DONE: Provide your best answer without asking again."
             
-            # STEP 8: Add scope instruction
-            if not is_in_scope:
-                system_prompt += f"\n\nIMPORTANT: This query is OUT-OF-SCOPE. Respond with:\n'{scope_info.get('out_of_scope_response', '')}'"
-            
             # STEP 9: Detect multi-intent queries and handle appropriately
             intent_parts = self._detect_multi_intent(user_input)
             
             if len(intent_parts) > 1:
                 # Multi-intent query: process each part separately to avoid timeout
-                print(f"Processing {len(intent_parts)} sub-queries separately...")
+                logger.info("Processing multi-intent query with %d parts", len(intent_parts))
                 responses = []
                 for i, part in enumerate(intent_parts):
-                    print(f"  Sub-query {i+1}/{len(intent_parts)}: {part}")
+                    logger.debug("Processing sub-query %d/%d (len=%d)", i + 1, len(intent_parts), len(part))
                     # Recursively process each part (without multi-intent detection to avoid loops)
                     sub_user_prompt = self.prompt_engineer.build_user_prompt(
                         user_input=part,
@@ -417,7 +487,7 @@ class LLMHandler:
             
             # Check for timeout specifically
             if result and result.get("is_timeout"):
-                print("⏱️ Timeout detected on Groq API - returning graceful fallback...")
+                logger.warning("Groq API timeout detected; returning graceful fallback (intent=%s)", intent)
                 fallback_response = self.prompt_engineer.build_fallback_prompt(intent)
                 self.fallback_count += 1
                 return {
@@ -452,7 +522,7 @@ class LLMHandler:
                 }
             
             # STEP 10: Fallback to Gemini (with timeout)
-            print("[FALLBACK] Groq API failed, falling back to Gemini...")
+            logger.info("Groq API failed; falling back to Gemini (intent=%s)", intent)
             result = self._call_gemini_api(system_prompt, user_prompt)
             response_time = time.time() - start_time
             self.fallback_count += 1
@@ -487,9 +557,7 @@ class LLMHandler:
             }
         
         except Exception as e:
-            print(f"CRITICAL ERROR in generate_response: {type(e).__name__}: {str(e)}")
-            import traceback
-            traceback.print_exc()
+            logger.exception("Unhandled error in generate_response: %s", type(e).__name__)
             return {
                 "response": "I'm having technical difficulties. Please try again.",
                 "error": str(e),
@@ -725,7 +793,12 @@ Application fee: Usually ₹500-2000
             self.cache_hits += 1
             # Update hit rate percentage
             self.cache_hit_rate = (self.cache_hits / self.cache_requests) * 100 if self.cache_requests > 0 else 0
-            print(f"[CACHE HIT] Rate: {self.cache_hit_rate:.1f}% ({self.cache_hits}/{self.cache_requests})")
+            logger.debug(
+                "Response cache hit (rate=%.1f%%, hits=%d/%d)",
+                self.cache_hit_rate,
+                self.cache_hits,
+                self.cache_requests,
+            )
             return self._response_cache[cache_key]
         
         return None
@@ -765,7 +838,7 @@ Application fee: Usually ₹500-2000
                     # Valid multi-intent: multiple parts, each meaningful
                     cleaned_parts = [p.strip() for p in parts if p.strip()]
                     if len(cleaned_parts) > 1:
-                        print(f"[SPLIT] Multi-intent detected! Splitting: {cleaned_parts}")
+                        logger.debug("Multi-intent detected: split into %d parts", len(cleaned_parts))
                         return cleaned_parts
         
         return [user_input]
@@ -795,13 +868,13 @@ Application fee: Usually ₹500-2000
         try:
             groq_api_key = self._get_current_groq_key()
             if not groq_api_key:
-                print("[ERROR] No Groq API keys available")
+                logger.warning("Groq API call skipped: no API keys configured")
                 return {"error": "No API keys configured"}
             
             # CHECK CACHE FIRST
             cached_response = self._get_cached_response(system_prompt, user_prompt)
             if cached_response:
-                print(f"[CACHE] Cache hit! Returning cached response")
+                logger.debug("Returning cached response for Groq call")
                 return cached_response
             
             # Retry loop with exponential backoff + JITTER
@@ -836,23 +909,38 @@ Application fee: Usually ₹500-2000
                     # Handle 429 (rate limit) - rotate key and retry
                     if response.status_code == 429:
                         self.rate_limit_count += 1
-                        print(f"Groq API error 429 (rate limit)")
+                        logger.warning(
+                            "Groq API returned HTTP 429 (attempt %d/%d)",
+                            attempt + 1,
+                            self.retry_max_attempts,
+                        )
                         
                         # Rotate to next healthy key if available
                         if len(self.groq_api_keys) > 1:
                             self._rotate_groq_key()
                             groq_api_key = self._get_current_groq_key()
                             
-                            # STRATEGY 3: Exponential backoff WITH JITTER
-                            wait_time = self._get_jittered_backoff_delay(attempt)
-                            print(f"[RETRY] Retrying in {wait_time:.2f}s with rotated key (attempt {attempt + 1}/{self.retry_max_attempts})...")
-                            time.sleep(wait_time)
-                            continue
+                            if attempt < self.retry_max_attempts - 1:
+                                wait_time = self._get_jittered_backoff_delay(attempt)
+                                logger.info(
+                                    "Retrying Groq call in %.2fs with rotated key (attempt %d/%d)",
+                                    wait_time,
+                                    attempt + 1,
+                                    self.retry_max_attempts,
+                                )
+                                time.sleep(wait_time)
+                                continue
+                            return {"error": "Rate limit exceeded after retries"}
                         else:
                             # Single key, retry with backoff + jitter
                             if attempt < self.retry_max_attempts - 1:
                                 wait_time = self._get_jittered_backoff_delay(attempt)
-                                print(f"[RETRY] Retrying in {wait_time:.2f}s (attempt {attempt + 1}/{self.retry_max_attempts})...")
+                                logger.info(
+                                    "Retrying Groq call in %.2fs (attempt %d/%d)",
+                                    wait_time,
+                                    attempt + 1,
+                                    self.retry_max_attempts,
+                                )
                                 time.sleep(wait_time)
                                 continue
                             else:
@@ -860,13 +948,18 @@ Application fee: Usually ₹500-2000
                     
                     # Handle other error codes
                     if response.status_code != 200:
-                        print(f"Groq API error {response.status_code}")
+                        logger.warning("Groq API returned HTTP %d", response.status_code)
                         last_error = f"Status {response.status_code}"
                         
                         # Retry transient errors (5xx)
                         if 500 <= response.status_code < 600 and attempt < self.retry_max_attempts - 1:
                             wait_time = self._get_jittered_backoff_delay(attempt)
-                            print(f"[RETRY] Retrying in {wait_time:.2f}s (attempt {attempt + 1}/{self.retry_max_attempts})...")
+                            logger.info(
+                                "Retrying Groq 5xx in %.2fs (attempt %d/%d)",
+                                wait_time,
+                                attempt + 1,
+                                self.retry_max_attempts,
+                            )
                             time.sleep(wait_time)
                             continue
                         
@@ -889,17 +982,17 @@ Application fee: Usually ₹500-2000
                             return {"error": "Empty response from Groq"}
                     
                     except (ValueError, KeyError, IndexError, TypeError) as parse_error:
-                        print(f"Error parsing Groq response: {parse_error}")
+                        logger.error("Failed to parse Groq API response: %s", type(parse_error).__name__)
                         return {"error": f"Parse error: {str(parse_error)}"}
                 
                 except requests.exceptions.Timeout:
                     self.timeout_count += 1
                     last_error = "Timeout"
-                    print(f"⏱️ Groq API timeout on attempt {attempt + 1}")
+                    logger.warning("Groq API timeout on attempt %d/%d", attempt + 1, self.retry_max_attempts)
                     
                     if attempt < self.retry_max_attempts - 1:
                         wait_time = self._get_jittered_backoff_delay(attempt)
-                        print(f"[RETRY] Retrying in {wait_time:.2f}s...")
+                        logger.info("Retrying Groq after timeout in %.2fs", wait_time)
                         time.sleep(wait_time)
                         continue
                     else:
@@ -907,26 +1000,26 @@ Application fee: Usually ₹500-2000
                 
                 except requests.exceptions.ConnectionError as e:
                     last_error = f"Connection error: {e}"
-                    print(f"Groq API connection error on attempt {attempt + 1}")
+                    logger.warning("Groq API connection error on attempt %d/%d", attempt + 1, self.retry_max_attempts)
                     
                     if attempt < self.retry_max_attempts - 1:
                         wait_time = self._get_jittered_backoff_delay(attempt)
-                        print(f"[RETRY] Retrying in {wait_time:.2f}s...")
+                        logger.info("Retrying Groq after connection error in %.2fs", wait_time)
                         time.sleep(wait_time)
                         continue
                 
                 except Exception as e:
                     last_error = str(e)
-                    print(f"Groq API error on attempt {attempt + 1}: {e}")
+                    logger.warning("Groq API error on attempt %d/%d: %s", attempt + 1, self.retry_max_attempts, type(e).__name__)
                     
                     if attempt < self.retry_max_attempts - 1:
                         wait_time = self._get_jittered_backoff_delay(attempt)
-                        print(f"[RETRY] Retrying in {wait_time:.2f}s...")
+                        logger.info("Retrying Groq in %.2fs", wait_time)
                         time.sleep(wait_time)
                         continue
             
             # All retries exhausted
-            print(f"[ERROR] Groq API failed after {self.retry_max_attempts} attempts: {last_error}")
+            logger.error("Groq API failed after %d attempts (%s)", self.retry_max_attempts, last_error)
             return {"error": last_error or "API call failed"}
         
         finally:
@@ -992,7 +1085,7 @@ Application fee: Usually ₹500-2000
             dict: Response or error dict
         """
         if not self.gemini_client:
-            print("[ERROR] GEMINI_API_KEY not set in environment")
+            logger.warning("Gemini API fallback skipped: GEMINI_API_KEY not configured")
             return {"error": "No Gemini API key configured"}
         
         try:
@@ -1018,9 +1111,9 @@ Application fee: Usually ₹500-2000
         except Exception as e:
             error_str = str(e)
             if "timeout" in error_str.lower():
-                print(f"⏱️ Gemini API timeout ({self.gemini_timeout}s limit)")
+                logger.warning("Gemini API timeout (%ss limit)", self.gemini_timeout)
                 return {"error": "Timeout", "is_timeout": True}
-            print(f"Gemini API error: {e}")
+            logger.error("Gemini API error: %s", type(e).__name__)
             return {"error": error_str}
     
     def get_stats(self) -> dict:

@@ -15,15 +15,41 @@ Features:
 - Typing indicator animation
 """
 
+import logging
+import threading
 import streamlit as st
 import time
-from datetime import datetime
+from datetime import datetime, date, timezone
 import os
 import uuid
 from dotenv import load_dotenv
 
 # Load environment variables
 load_dotenv()
+
+# Sync Streamlit Cloud secrets (if present) into environment variables for handlers
+try:
+    for _secret_key in (
+        "GROQ_API_KEY",
+        "GROQ_API_KEY_1",
+        "GROQ_API_KEY_2",
+        "GROQ_API_KEY_3",
+        "GROQ_API_KEY_4",
+        "GROQ_API_KEY_5",
+        "GEMINI_API_KEY",
+        "DAILY_QUERY_LIMIT",
+        "SESSION_QUERY_LIMIT",
+        "DISABLE_DB_LOGGING",
+    ):
+        if _secret_key in st.secrets and not os.getenv(_secret_key):
+            os.environ[_secret_key] = str(st.secrets[_secret_key])
+except Exception:
+    pass
+
+logging.basicConfig(
+    level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 
 # Import our modules
 from intent_model import IntentClassifier
@@ -38,10 +64,53 @@ from session_greeter import SessionGreeter
 from error_recovery import ErrorRecovery
 from emotional_tone_detector import EmotionalToneDetector
 from intent_refiner import IntentRefiner
+from input_guardrails import sanitize_user_input
 from utils import (
     get_time_greeting, get_time_of_day, calculate_confidence_percentage,
     is_college_domain_query, truncate_text, get_current_timestamp
 )
+
+
+# Process-wide daily rate limiter to protect API quota in public demos
+_RATE_LIMIT_LOCK = threading.Lock()
+_DAILY_USAGE = {"date": None, "count": 0}
+
+
+def _get_int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def check_and_increment_demo_quota(session_state) -> tuple[bool, str]:
+    """Enforce configurable per-session and process-wide daily query limits."""
+    daily_limit = _get_int_env("DAILY_QUERY_LIMIT", 200)
+    session_limit = _get_int_env("SESSION_QUERY_LIMIT", 30)
+
+    session_count = session_state.get("session_query_count", 0)
+    if session_count >= session_limit:
+        return (
+            False,
+            f"Session query limit ({session_limit} messages) reached. "
+            "Start a new session or run locally with your own API key.",
+        )
+
+    today = date.today().isoformat()
+    with _RATE_LIMIT_LOCK:
+        if _DAILY_USAGE["date"] != today:
+            _DAILY_USAGE["date"] = today
+            _DAILY_USAGE["count"] = 0
+        if _DAILY_USAGE["count"] >= daily_limit:
+            return (
+                False,
+                f"Daily demo quota ({daily_limit} requests) has been reached. "
+                "Please try again tomorrow or run locally via Docker with your own API key.",
+            )
+        _DAILY_USAGE["count"] += 1
+
+    session_state.session_query_count = session_count + 1
+    return True, ""
 
 
 # Page configuration
@@ -1453,16 +1522,34 @@ def chat_interface():
     should_process = bool(user_input) or last_is_user
     
     if should_process:
-        # If user typed something new, add it to messages
+        # If user typed something new, sanitize and add it to messages
         if user_input:
+            sanitized_msg, _ = sanitize_user_input(user_input)
+            message_to_process = sanitized_msg or user_input.strip()
             st.session_state.messages.append({
                 "role": "user",
-                "content": user_input
+                "content": message_to_process
             })
-            message_to_process = user_input
         else:
             # Use the last unprocessed user message
-            message_to_process = st.session_state.messages[-1]["content"]
+            message_to_process, _ = sanitize_user_input(st.session_state.messages[-1]["content"])
+
+        allowed, limit_msg = check_and_increment_demo_quota(st.session_state)
+        if not allowed:
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": limit_msg,
+                "debug_info": {
+                    "intent": "rate_limited",
+                    "confidence": 1.0,
+                    "emotion": "neutral",
+                    "llm_source": "rate_limit",
+                    "response_time": 0.0,
+                    "is_in_scope": True,
+                    "should_clarify": False,
+                },
+            })
+            st.rerun()
         
         # Show enhanced loading state with processing steps
         progress_placeholder = st.empty()

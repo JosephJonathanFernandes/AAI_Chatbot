@@ -9,7 +9,12 @@ import os
 from typing import Dict, List, Optional
 from datetime import datetime
 from statistics import mean, stdev, median
+from pathlib import Path
 import sys
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 # Import chatbot modules
 try:

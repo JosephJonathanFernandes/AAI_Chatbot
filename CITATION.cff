@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: "AAI_Chatbot: Guided NLP + LLM College Assistant"
+message: "If you use this software, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Fernandes
+    given-names: Joseph Jonathan
+repository-code: "https://github.com/JosephJonathanFernandes/AAI_Chatbot"
+license: MIT
+keywords:
+  - chatbot
+  - nlp
+  - llm
+  - streamlit
+  - groq
+  - intent-classification
+  - rag
+year: 2026
