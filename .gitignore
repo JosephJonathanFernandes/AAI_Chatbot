@@ -9,6 +9,7 @@ __pycache__/
 *$py.class
 *.so
 .Python
+.venv/
 venv/
 env/
 ENV/
@@ -42,6 +43,11 @@ MANIFEST
 # Database and Logs
 chatbot.db
 *.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 *.log
 logs/
 
@@ -50,6 +56,7 @@ logs/
 *.model
 *.pth
 *.h5
+*.joblib
 
 # Streamlit
 .streamlit/cache/

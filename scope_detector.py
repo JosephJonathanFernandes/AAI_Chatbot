@@ -188,7 +188,14 @@ class ScopeDetector:
         if not query or not isinstance(query, str):
             return True, "empty_query", 0.5
         
-        query_lower = query.lower()
+        from input_guardrails import sanitize_user_input
+        sanitized_query, guardrail_meta = sanitize_user_input(query)
+        if guardrail_meta.get("prompt_injection_detected"):
+            return False, "prompt_injection_detected", 0.99
+        if not sanitized_query:
+            return True, "empty_query", 0.5
+
+        query_lower = sanitized_query.lower()
         
         # Level 0: Check for college context FIRST (override ambiguous queries)
         has_college_context = any(prefix in query_lower for prefix in self.COLLEGE_CONTEXT_PREFIXES)

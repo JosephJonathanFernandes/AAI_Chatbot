@@ -3,11 +3,15 @@ SQLite database handler for logging chatbot interactions.
 Manages schema creation, logging, analytics, and connection pooling.
 """
 
+import logging
+import os
 import sqlite3
 import threading
 from datetime import datetime
 from queue import Queue
 from utils import get_current_timestamp
+
+logger = logging.getLogger(__name__)
 
 
 class SimpleConnectionPool:
@@ -37,7 +41,7 @@ class SimpleConnectionPool:
                 self.connections.put(conn, block=False)
                 self.created_count += 1
             except Exception as e:
-                print(f"[CONNECTION_POOL] Error creating initial connection: {e}")
+                logger.error("Error creating initial SQLite connection: %s", e)
     
     def _create_connection(self):
         """Create a new database connection."""
@@ -94,14 +98,20 @@ class SimpleConnectionPool:
 class ChatbotDatabase:
     """Handles SQLite logging for chatbot interactions with connection pooling."""
 
-    def __init__(self, db_path="chatbot.db"):
+    def __init__(self, db_path="chatbot.db", logging_enabled=None):
         """
         Initialize database connection.
 
         Args:
             db_path (str): Path to SQLite database file
+            logging_enabled (bool, optional): Override DISABLE_DB_LOGGING env var
         """
         self.db_path = db_path
+        if logging_enabled is None:
+            disable_flag = os.getenv("DISABLE_DB_LOGGING", "").strip().lower()
+            self.logging_enabled = disable_flag not in {"1", "true", "yes", "on"}
+        else:
+            self.logging_enabled = bool(logging_enabled)
         self.connection_pool = SimpleConnectionPool(db_path, pool_size=5)
         self.create_tables()
 
@@ -284,6 +294,10 @@ class ChatbotDatabase:
         Returns:
             bool: True if logging successful
         """
+        if not self.logging_enabled:
+            logger.debug("SQLite interaction logging is disabled (DISABLE_DB_LOGGING)")
+            return False
+
         try:
             conn = self.get_connection()
             if not conn:
@@ -308,7 +322,7 @@ class ChatbotDatabase:
             return True
 
         except sqlite3.Error as e:
-            print(f"Error logging interaction: {e}")
+            logger.error("Error logging interaction to SQLite: %s", e)
             return False
 
     def get_logs(self, limit=50, intent_filter=None):
