@@ -8,7 +8,7 @@ Contributions are welcome! Please keep changes focused, well-tested, and free of
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-pip install pytest pytest-cov pytest-timeout pytest-mock
+pip install pytest pytest-cov pytest-timeout pytest-mock colorama
 cp .env.example .env
 ```
 

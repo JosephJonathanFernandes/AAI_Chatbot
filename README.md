@@ -108,7 +108,7 @@ python main.py --logs 50
 All automated `pytest` tests run **without API keys** (external Groq and Gemini calls are mocked):
 
 ```bash
-pip install pytest pytest-cov pytest-timeout pytest-mock
+pip install pytest pytest-cov pytest-timeout pytest-mock colorama
 pytest --cov=. --cov-report=term-missing
 ```
 
